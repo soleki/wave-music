@@ -2173,6 +2173,39 @@ pub fn render_settings(app: &mut WaveApp, ui: &mut egui::Ui) {
                             if ui.button("yt-dlp on GitHub").clicked() { let _ = open::that("https://github.com/yt-dlp/yt-dlp"); }
                             if ui.button("ytm-rs (inspiration)").clicked() { let _ = open::that("https://grapedjuice.github.io/ytm-rs/"); }
                         });
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Updates").color(Color32::WHITE).size(15.0).strong());
+                        ui.label(RichText::new("Wave Music checks GitHub Releases (soleki/wave-music) at startup. Download a new version here, then restart to install it.").color(sub).size(12.5));
+                        let upd = app.update_available.clone();
+                        if app.update_checking {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Checking GitHub for updates…").color(sub).size(13.0));
+                            });
+                        } else if let Some((tag, _url)) = &upd {
+                            ui.label(RichText::new(format!("Wave Music {} is available.", tag)).color(accent).size(13.5).strong());
+                            if let Some(f) = app.update_progress {
+                                ui.label(RichText::new(format!("Downloading update… {:.0}%", f * 100.0)).color(sub).size(13.0));
+                                widgets::progress_bar(ui, f, accent, 320.0);
+                            } else if app.update_downloaded.is_some() {
+                                if ui.add(egui::Button::new(RichText::new("Restart to update").color(Color32::BLACK).strong())
+                                    .fill(accent)
+                                    .rounding(egui::Rounding::same(10.0)))
+                                    .clicked()
+                                {
+                                    app.restart_to_update(ui.ctx());
+                                }
+                            } else if ui.button("Download update").clicked() {
+                                app.download_update();
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                if ui.button("Check for updates").clicked() {
+                                    app.check_for_updates(true);
+                                }
+                                ui.label(RichText::new(format!("Current version v{}", env!("CARGO_PKG_VERSION"))).color(sub).size(12.5));
+                            });
+                        }
                     }
                 }
             });

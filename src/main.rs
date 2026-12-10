@@ -37,6 +37,10 @@ pub enum Msg {
     SearchDone { query: String, results: ytm::SearchResults },
     HomeDone(Result<ytm::BrowsePage, String>),
     HomeTracksDone(Vec<Track>),
+    UpdateCheckDone(Result<Option<(String, String)>, String>),
+    UpdateDownloadProgress(f32),
+    UpdateDownloadDone(PathBuf),
+    UpdateDownloadFailed(String),
     ExploreDone(Result<ytm::BrowsePage, String>),
     BrowseDone { id: String, is_artist: bool, page: Result<ytm::BrowsePage, String> },
     RadioDone(Vec<Track>),
@@ -155,11 +159,97 @@ pub struct WaveApp {
     pub playlist_find: String,
     pub queue_find: String,
     pub settings_category: String,
+    pub update_available: Option<(String, String)>,
+    pub update_downloaded: Option<PathBuf>,
+    pub update_progress: Option<f32>,
+    pub update_checking: bool,
+    pub update_check_manual: bool,
     pub discord: DiscordHandle,
     last_discord_update: Instant,
     last_discord_key: String,
     pub ytdlp_status: String,
     pub follow_lyrics: bool,
+}
+
+pub const UPDATE_REPO: &str = "soleki/wave-music";
+
+fn version_is_newer(tag: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.trim().trim_start_matches('v').split('-').next().unwrap_or("")
+            .split('.').filter_map(|p| p.parse::<u32>().ok()).collect()
+    };
+    let cur = parse(env!("CARGO_PKG_VERSION"));
+    let new = parse(tag);
+    for i in 0..new.len().max(cur.len()) {
+        match (new.get(i), cur.get(i)) {
+            (Some(n), Some(c)) if n != c => return n > c,
+            (Some(_), None) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Fetch the latest GitHub release; Ok(Some((tag, asset_url))) when a newer
+/// version with a WaveMusic.exe asset exists, Ok(None) when up to date / no releases.
+fn fetch_latest_release() -> Result<Option<(String, String)>, String> {
+    // Primary: the releases atom feed (not subject to API rate limits, which
+    // shared/VPN IPs hit quickly — 403s). Tag is parsed from the first entry's id.
+    let atom_url = format!("https://github.com/{}/releases.atom", UPDATE_REPO);
+    if let Ok(resp) = ytm::client().get(&atom_url).header("User-Agent", "wave-music-updater").send() {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text() {
+                if let Some(entry) = text.split("<entry>").nth(1) {
+                    if let Some(id_start) = entry.find("<id>") {
+                        let seg = &entry[id_start + 4..];
+                        if let Some(end) = seg.find("</id>") {
+                            let id = &seg[..end];
+                            if let Some(tag) = id.rsplit('/').next() {
+                                let tag = tag.trim();
+                                if !tag.is_empty() && version_is_newer(tag) {
+                                    let asset = format!(
+                                        "https://github.com/{}/releases/download/{}/WaveMusic.exe",
+                                        UPDATE_REPO, tag
+                                    );
+                                    return Ok(Some((tag.to_string(), asset)));
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                return Ok(None); // feed fetched, no (newer) release entries
+            }
+        }
+    }
+    // Fallback: REST API
+    let url = format!("https://api.github.com/repos/{}/releases/latest", UPDATE_REPO);
+    let resp = ytm::client().get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "wave-music-updater")
+        .send()
+        .map_err(|e| e.to_string())?;
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("GitHub HTTP {}", resp.status()));
+    }
+    let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
+    let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    if tag.is_empty() || !version_is_newer(&tag) {
+        return Ok(None);
+    }
+    let asset_url = v.get("assets").and_then(|a| a.as_array())
+        .and_then(|arr| arr.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some("WaveMusic.exe")))
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .unwrap_or("")
+        .to_string();
+    if asset_url.is_empty() {
+        return Err(format!("Release {} has no WaveMusic.exe asset", tag));
+    }
+    Ok(Some((tag, asset_url)))
 }
 
 fn eq10_of(settings: &models::Settings) -> [f32; 10] {
@@ -254,6 +344,11 @@ impl WaveApp {
             playlist_find: String::new(),
             queue_find: String::new(),
             settings_category: "appearance".to_string(),
+            update_available: None,
+            update_downloaded: None,
+            update_progress: None,
+            update_checking: false,
+            update_check_manual: false,
             discord: DiscordHandle::new(),
             last_discord_update: Instant::now(), last_discord_key: String::new(),
             ytdlp_status, follow_lyrics: true,
@@ -263,6 +358,7 @@ impl WaveApp {
         app.discord.set_enabled(app.db.settings.discord_enabled, &app.db.settings.discord_client_id.clone());
         app.load_home();
         app.scan_local();
+        app.check_for_updates(false);
         if app.engine.is_none() {
             app.toast("Audio output could not be opened. Check your default sound device.".into());
         }
@@ -337,6 +433,61 @@ impl WaveApp {
     }
 
     // ---------- network spawns ----------
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if self.update_checking { return; }
+        self.update_checking = true;
+        self.update_check_manual = manual;
+        let tx = self.msg_tx.clone();
+        std::thread::spawn(move || {
+            let r = fetch_latest_release();
+            let _ = tx.send(Msg::UpdateCheckDone(r));
+        });
+    }
+
+    pub fn download_update(&mut self) {
+        let Some((_, url)) = self.update_available.clone() else { return };
+        if self.update_downloaded.is_some() || self.update_progress.is_some() { return; }
+        self.update_progress = Some(0.0);
+        let tx = self.msg_tx.clone();
+        std::thread::spawn(move || {
+            let dest = store::data_dir().join("updates").join("WaveMusic-new.exe");
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tx2 = tx.clone();
+            match ytm::download_url_to(&url, &dest, &move |f: f32| {
+                let _ = tx2.send(Msg::UpdateDownloadProgress(f));
+            }) {
+                Ok(_) => { let _ = tx.send(Msg::UpdateDownloadDone(dest)); }
+                Err(e) => { let _ = tx.send(Msg::UpdateDownloadFailed(e)); }
+            }
+        });
+    }
+
+    pub fn restart_to_update(&mut self, ctx: &egui::Context) {
+        let Some(new_exe) = self.update_downloaded.clone() else { return };
+        let Ok(cur_exe) = std::env::current_exe() else { return };
+        let dir = store::data_dir().join("updates");
+        let _ = std::fs::create_dir_all(&dir);
+        let script_path = dir.join("update.ps1");
+        let script = format!(
+            "$old = '{}'\n$new = '{}'\nWait-Process -Id {} -ErrorAction SilentlyContinue\nStart-Sleep -Milliseconds 500\nCopy-Item -Path $new -Destination $old -Force -ErrorAction SilentlyContinue\nRemove-Item $new -Force -ErrorAction SilentlyContinue\nStart-Process -FilePath $old\nRemove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
+            cur_exe.display(), new_exe.display(), std::process::id()
+        );
+        if std::fs::write(&script_path, &script).is_err() {
+            self.toast("Could not prepare the updater script".into());
+            return;
+        }
+        let spawned = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &script_path.display().to_string()])
+            .spawn();
+        if spawned.is_err() {
+            self.toast("Could not launch the updater".into());
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     pub fn load_home(&mut self) {
         if self.home_loading { return; }
         self.home_loading = true;
@@ -1269,6 +1420,38 @@ impl WaveApp {
                         self.toast(e);
                     }
                 }
+                Ok(Msg::UpdateCheckDone(r)) => {
+                    self.update_checking = false;
+                    match r {
+                        Ok(Some((tag, url))) => {
+                            self.update_available = Some((tag.clone(), url));
+                            self.toast(format!("Wave Music {} is available — see Settings › About", tag));
+                        }
+                        Ok(None) => {
+                            if self.update_check_manual {
+                                self.toast(format!("Wave Music is up to date (v{})", env!("CARGO_PKG_VERSION")));
+                            }
+                        }
+                        Err(e) => {
+                            if self.update_check_manual {
+                                self.toast(format!("Update check failed: {}", e));
+                            }
+                        }
+                    }
+                    self.update_check_manual = false;
+                }
+                Ok(Msg::UpdateDownloadProgress(f)) => {
+                    self.update_progress = Some(f);
+                }
+                Ok(Msg::UpdateDownloadDone(path)) => {
+                    self.update_progress = None;
+                    self.update_downloaded = Some(path);
+                    self.toast("Update downloaded — click Restart to update".into());
+                }
+                Ok(Msg::UpdateDownloadFailed(e)) => {
+                    self.update_progress = None;
+                    self.toast(format!("Update download failed: {}", e));
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
@@ -1709,6 +1892,22 @@ fn cli_test_search() -> eframe::Result<()> {
     Ok(())
 }
 
+fn cli_test_update() -> eframe::Result<()> {
+    attach_parent_console();
+    let mut out = String::new();
+    out.push_str(&format!("current version: v{}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("checking https://api.github.com/repos/{}/releases/latest ...\n", UPDATE_REPO));
+    match fetch_latest_release() {
+        Ok(Some((tag, url))) => out.push_str(&format!("UPDATE AVAILABLE: {} -> {}\n", tag, url)),
+        Ok(None) => out.push_str("up to date (or no releases published yet)\n"),
+        Err(e) => out.push_str(&format!("check failed: {}\n", e)),
+    }
+    print!("{}", out);
+    // also mirror to a file: with the GUI subsystem, stdout may go to the attached console instead of a pipe
+    let _ = std::fs::write(std::env::temp_dir().join("wave-update-test.txt"), &out);
+    Ok(())
+}
+
 fn cli_test_audio() -> eframe::Result<()> {
     attach_parent_console();
     let args: Vec<String> = std::env::args().collect();
@@ -1757,6 +1956,7 @@ fn cli_test_audio() -> eframe::Result<()> {
 fn main() -> eframe::Result<()> {
     let _first_arg = std::env::args().nth(1).unwrap_or_default();
     if _first_arg == "--test-search" { return cli_test_search(); }
+    if _first_arg == "--test-update" { return cli_test_update(); }
     if _first_arg == "--test-audio" { return cli_test_audio(); }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
