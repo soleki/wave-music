@@ -5,3 +5,5 @@
 /ytm-rs-setup*.exe
 /WaveMusic.exe.new
 *.log
+/ytm-rs-fork/
+/ytm-rs-wave.exe
