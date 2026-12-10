@@ -1,0 +1,7 @@
+/target
+/WaveMusic.exe
+*.part
+
+/ytm-rs-setup*.exe
+/WaveMusic.exe.new
+*.log
